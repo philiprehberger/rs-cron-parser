@@ -205,6 +205,47 @@ impl DateTime {
     pub fn day_of_week(&self) -> u8 {
         day_of_week(self.year, self.month, self.day)
     }
+
+    /// Step back by one minute, returning a new `DateTime` with second set to 0.
+    fn prev_minute(&self) -> DateTime {
+        let mut year = self.year;
+        let mut month = self.month;
+        let mut day = self.day;
+        let mut hour = self.hour;
+        let mut minute = self.minute as i16 - 1;
+
+        if minute < 0 {
+            minute = 59;
+            let h = hour as i16 - 1;
+            if h < 0 {
+                hour = 23;
+                let d = day as i16 - 1;
+                if d < 1 {
+                    let prev_month = month as i16 - 1;
+                    if prev_month < 1 {
+                        month = 12;
+                        year -= 1;
+                    } else {
+                        month = prev_month as u8;
+                    }
+                    day = days_in_month(year, month);
+                } else {
+                    day = d as u8;
+                }
+            } else {
+                hour = h as u8;
+            }
+        }
+
+        DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute: minute as u8,
+            second: 0,
+        }
+    }
 }
 
 impl Ord for DateTime {
@@ -650,6 +691,126 @@ impl CronExpr {
                 Some(next) => {
                     results.push(next);
                     current = next;
+                }
+                None => break,
+            }
+        }
+        results
+    }
+
+    /// Find the most recent datetime that matches this cron expression, strictly before `dt`.
+    ///
+    /// Returns `None` if no match is found within ~4 years of searching.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use philiprehberger_cron_parser::{CronExpr, DateTime};
+    ///
+    /// let expr = CronExpr::parse("0 9 * * *").unwrap();
+    /// let dt = DateTime { year: 2026, month: 3, day: 15, hour: 8, minute: 0, second: 0 };
+    /// let prev = expr.prev_from(&dt).unwrap();
+    /// assert_eq!(prev, DateTime { year: 2026, month: 3, day: 14, hour: 9, minute: 0, second: 0 });
+    /// ```
+    #[must_use]
+    pub fn prev_from(&self, dt: &DateTime) -> Option<DateTime> {
+        // Start from the previous minute before dt (with seconds zeroed)
+        let mut candidate = DateTime {
+            year: dt.year,
+            month: dt.month,
+            day: dt.day,
+            hour: dt.hour,
+            minute: dt.minute,
+            second: 0,
+        }
+        .prev_minute();
+
+        // Safety limit: don't search more than ~4 years of minutes
+        let max_iterations = 4 * 366 * 24 * 60;
+        for _ in 0..max_iterations {
+            // Fast-skip: if month doesn't match, jump to last day of previous matching month
+            if !self.month.contains(candidate.month) {
+                let prev_month = candidate.month as i16 - 1;
+                let (new_year, new_month) = if prev_month < 1 {
+                    (candidate.year - 1, 12u8)
+                } else {
+                    (candidate.year, prev_month as u8)
+                };
+                candidate = DateTime {
+                    year: new_year,
+                    month: new_month,
+                    day: days_in_month(new_year, new_month),
+                    hour: 23,
+                    minute: 59,
+                    second: 0,
+                };
+                continue;
+            }
+
+            // Fast-skip: if day doesn't match both day-of-month and day-of-week
+            if !self.day_of_month.contains(candidate.day)
+                || !self.day_of_week.contains(candidate.day_of_week())
+            {
+                // Step back to 23:59 of the previous day
+                candidate = DateTime {
+                    year: candidate.year,
+                    month: candidate.month,
+                    day: candidate.day,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                }
+                .prev_minute();
+                continue;
+            }
+
+            // Fast-skip: if hour doesn't match
+            if !self.hour.contains(candidate.hour) {
+                candidate = DateTime {
+                    year: candidate.year,
+                    month: candidate.month,
+                    day: candidate.day,
+                    hour: candidate.hour,
+                    minute: 0,
+                    second: 0,
+                }
+                .prev_minute();
+                continue;
+            }
+
+            if self.matches(&candidate) {
+                return Some(candidate);
+            }
+
+            candidate = candidate.prev_minute();
+        }
+
+        None
+    }
+
+    /// Returns the most recent `n` matching datetimes before `dt`, in reverse chronological order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use philiprehberger_cron_parser::{CronExpr, DateTime};
+    ///
+    /// let expr = CronExpr::parse("0 * * * *").unwrap();
+    /// let dt = DateTime { year: 2026, month: 3, day: 15, hour: 12, minute: 0, second: 0 };
+    /// let times = expr.prev_n_from(&dt, 3);
+    /// assert_eq!(times.len(), 3);
+    /// assert_eq!(times[0].hour, 11);
+    /// assert_eq!(times[2].hour, 9);
+    /// ```
+    #[must_use]
+    pub fn prev_n_from(&self, dt: &DateTime, n: usize) -> Vec<DateTime> {
+        let mut results = Vec::with_capacity(n);
+        let mut current = *dt;
+        for _ in 0..n {
+            match self.prev_from(&current) {
+                Some(prev) => {
+                    results.push(prev);
+                    current = prev;
                 }
                 None => break,
             }
@@ -1355,5 +1516,111 @@ mod tests {
 
         let err = ParseError::InvalidAlias("@bogus".to_string());
         assert!(format!("{}", err).contains("@bogus"));
+    }
+
+    // -- prev_minute() tests --
+
+    #[test]
+    fn test_prev_minute_basic() {
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 5, second: 30 };
+        let prev = dt.prev_minute();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 4, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_minute_hour_underflow() {
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 0, second: 0 };
+        let prev = dt.prev_minute();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 15, hour: 9, minute: 59, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_minute_day_underflow() {
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 0, minute: 0, second: 0 };
+        let prev = dt.prev_minute();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 14, hour: 23, minute: 59, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_minute_month_underflow() {
+        // 2026 is not a leap year, so Feb has 28 days
+        let dt = DateTime { year: 2026, month: 3, day: 1, hour: 0, minute: 0, second: 0 };
+        let prev = dt.prev_minute();
+        assert_eq!(prev, DateTime { year: 2026, month: 2, day: 28, hour: 23, minute: 59, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_minute_year_underflow() {
+        let dt = DateTime { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+        let prev = dt.prev_minute();
+        assert_eq!(prev, DateTime { year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 0 });
+    }
+
+    // -- prev_from() tests --
+
+    #[test]
+    fn test_prev_from_daily_9am() {
+        let expr = CronExpr::parse("0 9 * * *").unwrap();
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 8, minute: 0, second: 0 };
+        let prev = expr.prev_from(&dt).unwrap();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 14, hour: 9, minute: 0, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_from_every_15_min() {
+        let expr = CronExpr::parse("*/15 * * * *").unwrap();
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 7, second: 0 };
+        let prev = expr.prev_from(&dt).unwrap();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 0, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_from_month_boundary() {
+        let expr = CronExpr::parse("0 0 1 * *").unwrap();
+        let dt = DateTime { year: 2027, month: 1, day: 15, hour: 0, minute: 0, second: 0 };
+        let prev = expr.prev_from(&dt).unwrap();
+        assert_eq!(prev, DateTime { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 0 });
+
+        // Strictly before: from the match itself, get the previous one
+        let dt2 = DateTime { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+        let prev2 = expr.prev_from(&dt2).unwrap();
+        assert_eq!(prev2, DateTime { year: 2026, month: 12, day: 1, hour: 0, minute: 0, second: 0 });
+    }
+
+    #[test]
+    fn test_prev_from_strict() {
+        // prev_from should return the previous match, not the input itself
+        let expr = CronExpr::parse("0 * * * *").unwrap();
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 0, second: 0 };
+        let prev = expr.prev_from(&dt).unwrap();
+        assert_eq!(prev, DateTime { year: 2026, month: 3, day: 15, hour: 9, minute: 0, second: 0 });
+    }
+
+    // -- prev_n_from() tests --
+
+    #[test]
+    fn test_prev_n_from() {
+        let expr = CronExpr::parse("0 * * * *").unwrap();
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 12, minute: 0, second: 0 };
+        let times = expr.prev_n_from(&dt, 3);
+        assert_eq!(times.len(), 3);
+        assert_eq!(times[0], DateTime { year: 2026, month: 3, day: 15, hour: 11, minute: 0, second: 0 });
+        assert_eq!(times[1], DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 0, second: 0 });
+        assert_eq!(times[2], DateTime { year: 2026, month: 3, day: 15, hour: 9, minute: 0, second: 0 });
+        // Reverse chronological order
+        for w in times.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+    }
+
+    // -- round-trip test --
+
+    #[test]
+    fn test_next_then_prev_round_trip() {
+        let expr = CronExpr::parse("0 9 * * *").unwrap();
+        let dt = DateTime { year: 2026, month: 3, day: 15, hour: 10, minute: 0, second: 0 };
+        let next = expr.next_from(&dt).unwrap();
+        let prev_of_next = expr.prev_from(&next.next_minute()).unwrap();
+        assert_eq!(prev_of_next, next);
     }
 }

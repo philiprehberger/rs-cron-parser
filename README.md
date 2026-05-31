@@ -4,13 +4,15 @@
 [![Crates.io](https://img.shields.io/crates/v/philiprehberger-cron-parser.svg)](https://crates.io/crates/philiprehberger-cron-parser)
 [![Last updated](https://img.shields.io/github/last-commit/philiprehberger/rs-cron-parser)](https://github.com/philiprehberger/rs-cron-parser/commits/main)
 
+![rs-cron-parser](https://raw.githubusercontent.com/philiprehberger/rs-cron-parser/main/package-card.webp)
+
 Cron expression parsing, scheduling, and human-readable descriptions
 
 ## Installation
 
 ```toml
 [dependencies]
-philiprehberger-cron-parser = "0.2.2"
+philiprehberger-cron-parser = "0.3.0"
 ```
 
 ## Usage
@@ -42,6 +44,22 @@ let ts = dt.to_timestamp();
 // ts = 1773565200
 ```
 
+### Find previous execution times
+
+```rust
+use philiprehberger_cron_parser::{CronExpr, DateTime};
+
+let expr = CronExpr::parse("0 9 * * 1-5").unwrap();
+let now = DateTime { year: 2026, month: 3, day: 16, hour: 14, minute: 0, second: 0 };
+
+// Most recent match before `now`
+let prev = expr.prev_from(&now).unwrap();
+// prev = DateTime { year: 2026, month: 3, day: 16, hour: 9, minute: 0, second: 0 }
+
+// Last 3 matches (reverse chronological)
+let recent = expr.prev_n_from(&now, 3);
+```
+
 ## API
 
 | Function / Type | Description |
@@ -49,6 +67,8 @@ let ts = dt.to_timestamp();
 | `CronExpr::parse(expr)` | Parse a cron expression |
 | `.next_from(dt)` | Next execution time after dt |
 | `.next_n_from(dt, n)` | Next N execution times |
+| `.prev_from(dt)` | Most recent execution time before dt |
+| `.prev_n_from(dt, n)` | Previous N execution times (reverse chronological) |
 | `.matches(dt)` | Check if dt matches the expression |
 | `.describe()` | Human-readable description |
 | `DateTime` | Simple date/time struct |
